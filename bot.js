@@ -16,6 +16,8 @@ let isFirstPlayerLoad = true;
 
 let lastUpdateId = 0;
 let lastSummaryDateKey = "";
+let isPolling = false;
+let isChecking = false;
 
 http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -24,9 +26,23 @@ http.createServer((req, res) => {
   console.log(`Sunucu ${PORT} portunda çalışıyor.`);
 });
 
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function sendTelegram(text) {
   const url = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
-  const res = await fetch(url, {
+  await fetchJsonWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -34,9 +50,6 @@ async function sendTelegram(text) {
       text
     })
   });
-  if (!res.ok) {
-    throw new Error(`Telegram HTTP ${res.status}`);
-  }
 }
 
 function getTurkeyNow() {
@@ -50,8 +63,7 @@ function getTurkeyNow() {
 }
 
 async function getLeaderboardText(title = "GÜNCEL PUAN TABLOSU") {
-  const scRes = await fetch(`${DB_URL}/scores.json`);
-  const scData = await scRes.json();
+  const scData = await fetchJsonWithTimeout(`${DB_URL}/scores.json`);
 
   if (!scData || typeof scData !== "object") {
     return `${title}\n\nHenüz kayıtlı skor bulunmuyor.`;
@@ -59,7 +71,7 @@ async function getLeaderboardText(title = "GÜNCEL PUAN TABLOSU") {
 
   const players = Object.entries(scData)
     .map(([key, item]) => ({
-      name: (item && (item.name || item.player)) || key,
+      name: (item && (item.name || item.player)) || decodeURIComponent(key),
       score: Number(item && item.score ? item.score : 0)
     }))
     .sort((a, b) => b.score - a.score);
@@ -73,12 +85,13 @@ async function getLeaderboardText(title = "GÜNCEL PUAN TABLOSU") {
 }
 
 async function pollTelegram() {
+  if (isPolling) return;
+  isPolling = true;
   try {
-    const res = await fetch(
-      `https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?offset=${lastUpdateId + 1}`
+    const data = await fetchJsonWithTimeout(
+      `https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?offset=${lastUpdateId + 1}&timeout=0`
     );
-    const data = await res.json();
-    if (!data.ok || !Array.isArray(data.result)) return;
+    if (!data || !data.ok || !Array.isArray(data.result)) return;
 
     for (const upd of data.result) {
       lastUpdateId = Math.max(lastUpdateId, upd.update_id);
@@ -87,25 +100,28 @@ async function pollTelegram() {
 
       if (!msgText || fromChatId !== CHAT_ID) continue;
 
-      if (msgText === "puan" || msgText === "puan tablosu" || msgText === "/puan") {
+      if (msgText === "puan" || msgText === "puan tablosu" || msgText === "skor" || msgText === "/puan") {
         const board = await getLeaderboardText("ANLIK PUAN TABLOSU");
         await sendTelegram(board);
       } else if (msgText === "merhaba" || msgText === "/start") {
         await sendTelegram(
-          "Selam! Hazırım.\n\n• Yeni kullanıcı girişlerini haber veririm.\n• Yeni geri bildirimleri anında iletirim.\n• 'puan' yazarsan anlık tabloyu atarım."
+          "Selam! Hazırım.\n\n• Sadece yeni kullanıcı girişlerini haber veririm.\n• Skor artışlarında bildirim atmam.\n• Yeni geri bildirimleri iletirim.\n• 'puan' veya 'skor' yazarsan anlık tabloyu atarım."
         );
       }
     }
   } catch (err) {
     console.error("Telegram okuma hatası:", err.message);
+  } finally {
+    isPolling = false;
   }
 }
 
 async function checkEventsAndSummary() {
+  if (isChecking) return;
+  isChecking = true;
   try {
-    const scRes = await fetch(`${DB_URL}/scores.json`);
-    const scData = await scRes.json();
-
+    // 1) Yalnızca yeni kullanıcı girişleri (skor güncellemelerinde mesaj atmaz)
+    const scData = await fetchJsonWithTimeout(`${DB_URL}/scores.json`);
     if (scData && typeof scData === "object") {
       for (const [key, item] of Object.entries(scData)) {
         if (!seenPlayerKeys.has(key)) {
@@ -119,9 +135,8 @@ async function checkEventsAndSummary() {
     }
     isFirstPlayerLoad = false;
 
-    const fbRes = await fetch(`${DB_URL}/feedbacks.json`);
-    const fbData = await fbRes.json();
-
+    // 2) Yeni geri bildirimler
+    const fbData = await fetchJsonWithTimeout(`${DB_URL}/feedbacks.json`);
     if (fbData && typeof fbData === "object") {
       for (const [id, item] of Object.entries(fbData)) {
         if (!seenFeedbackIds.has(id)) {
@@ -136,6 +151,7 @@ async function checkEventsAndSummary() {
     }
     isFirstFeedbackLoad = false;
 
+    // 3) Gün sonu otomatik puan tablosu (Türkiye saati 22:00)
     const tr = getTurkeyNow();
     if (
       tr.hour === SUMMARY_HOUR &&
@@ -148,6 +164,8 @@ async function checkEventsAndSummary() {
     }
   } catch (err) {
     console.error("Kontrol hatası:", err.message);
+  } finally {
+    isChecking = false;
   }
 }
 
