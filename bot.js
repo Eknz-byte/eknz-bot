@@ -103,7 +103,6 @@ async function pollTelegram() {
 
 async function checkEventsAndSummary() {
   try {
-    // 1) Yeni kullanıcı girişlerini kontrol et (yeni skor artışlarında mesaj atmaz)
     const scRes = await fetch(`${DB_URL}/scores.json`);
     const scData = await scRes.json();
 
@@ -120,7 +119,6 @@ async function checkEventsAndSummary() {
     }
     isFirstPlayerLoad = false;
 
-    // 2) Yeni geri bildirimleri kontrol et
     const fbRes = await fetch(`${DB_URL}/feedbacks.json`);
     const fbData = await fbRes.json();
 
@@ -138,7 +136,6 @@ async function checkEventsAndSummary() {
     }
     isFirstFeedbackLoad = false;
 
-    // 3) Gün sonu otomatik puan tablosu kontrolü (Türkiye saati 22:00)
     const tr = getTurkeyNow();
     if (
       tr.hour === SUMMARY_HOUR &&
