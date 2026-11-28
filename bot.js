@@ -1,14 +1,18 @@
 const http = require("http");
 
 const BOT_TOKEN = "9208153652:AAFw6yyqlNIgCmobhFPgXe1zKFf00-AsW_I";
-let CHAT_ID = "8753009686";
+const CHAT_ID = "8753009686";
 const DB_URL = "https://ulke-bulma-oyunu-default-rtdb.europe-west1.firebasedatabase.app";
 const PORT = process.env.PORT || 3000;
 
+// Gün sonu özet saati (Türkiye saati / sunucu saatine göre ayarlanabilir; aşağıda UTC+3 ayarlı)
+const SUMMARY_HOUR = 22;
+const SUMMARY_MINUTE = 0;
+
 let seenFeedbackIds = new Set();
-let lastScoresMap = new Map();
-let isFirstLoad = true;
+let isFirstFeedbackLoad = true;
 let lastUpdateId = 0;
+let lastSummaryDateKey = "";
 
 http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -18,7 +22,6 @@ http.createServer((req, res) => {
 });
 
 async function sendTelegram(text) {
-  if (!CHAT_ID) return;
   const url = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
   await fetch(url, {
     method: "POST",
@@ -28,6 +31,44 @@ async function sendTelegram(text) {
       text
     })
   });
+}
+
+function getTurkeyNow() {
+  const now = new Date();
+  const trTime = new Date(now.getTime() + 3 * 60 * 60 * 1000);
+  return {
+    dateKey: trTime.toISOString().slice(0, 10),
+    hour: trTime.getUTCHours(),
+    minute: trTime.getUTCMinutes()
+  };
+}
+
+async function getLeaderboardText(title = "GÜNCEL PUAN TABLOSU") {
+  const scRes = await fetch(`${DB_URL}/scores.json`);
+  const scData = await scRes.json();
+
+  if (!scData || typeof scData !== "object") {
+    return `${title}\n\nHenüz kayıtlı skor bulunmuyor.`;
+  }
+
+  const players = Object.entries(scData)
+    .map(([key, item]) => ({
+      name: (item && (item.name || item.player)) || key,
+      score: Number(item && item.score ? item.score : 0)
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  if (players.length === 0) {
+    return `${title}\n\nHenüz kayıtlı skor bulunmuyor.`;
+  }
+
+  const medals = ["1.", "2.", "3."];
+  const lines = players.slice(0, 15).map((p, idx) => {
+    const prefix = medals[idx] || `${idx + 1}.`;
+    return `${prefix} ${p.name} — ${p.score} puan`;
+  });
+
+  return `${title}\n\n${lines.join("\n")}`;
 }
 
 async function pollTelegram() {
@@ -40,11 +81,18 @@ async function pollTelegram() {
 
     for (const upd of data.result) {
       lastUpdateId = Math.max(lastUpdateId, upd.update_id);
-      const chatId = upd.message?.chat?.id || upd.callback_query?.message?.chat?.id;
-      if (chatId && !CHAT_ID) {
-        CHAT_ID = String(chatId);
-        console.log("Chat ID bulundu:", CHAT_ID);
-        await sendTelegram(`Bulut bağlantısı tamam! Chat ID: ${CHAT_ID}\nBilgisayarın kapalıyken de buradan haber vereceğim.`);
+      const msgText = (upd.message?.text || "").trim().toLowerCase();
+      const fromChatId = String(upd.message?.chat?.id || "");
+
+      if (!msgText || fromChatId !== CHAT_ID) continue;
+
+      if (msgText === "puan" || msgText === "puan tablosu" || msgText === "/puan") {
+        const board = await getLeaderboardText("ANLIK PUAN TABLOSU");
+        await sendTelegram(board);
+      } else if (msgText === "merhaba" || msgText === "/start") {
+        await sendTelegram(
+          "Selam! Hazırım.\n\n• Anlık sıralama için: puan veya puan tablosu yaz.\n• Her gün 22:00'de otomatik gün sonu puan durumu atarım.\n• Yeni geri bildirimleri anında haber veririm."
+        );
       }
     }
   } catch (err) {
@@ -52,9 +100,9 @@ async function pollTelegram() {
   }
 }
 
-async function checkDatabase() {
-  if (!CHAT_ID) return;
+async function checkFeedbacksAndSummary() {
   try {
+    // 1) Yeni geri bildirimleri kontrol et (skor artışlarında spam yapmaz)
     const fbRes = await fetch(`${DB_URL}/feedbacks.json`);
     const fbData = await fbRes.json();
 
@@ -62,7 +110,7 @@ async function checkDatabase() {
       for (const [id, item] of Object.entries(fbData)) {
         if (!seenFeedbackIds.has(id)) {
           seenFeedbackIds.add(id);
-          if (!isFirstLoad) {
+          if (!isFirstFeedbackLoad) {
             await sendTelegram(
               `Yeni Geri Bildirim!\nOyuncu: ${item.player || "Anonim"}\nSkor: ${item.score ?? 0}\nMesaj: ${item.message}`
             );
@@ -70,32 +118,26 @@ async function checkDatabase() {
         }
       }
     }
+    isFirstFeedbackLoad = false;
 
-    const scRes = await fetch(`${DB_URL}/scores.json`);
-    const scData = await scRes.json();
-
-    if (scData && typeof scData === "object") {
-      for (const [key, item] of Object.entries(scData)) {
-        const currentScore = Number(item.score || 0);
-        const prevScore = lastScoresMap.get(key);
-
-        if (!isFirstLoad && (prevScore === undefined || currentScore > prevScore)) {
-          await sendTelegram(
-            `Skor Güncellendi!\nOyuncu: ${item.name || key}\nYeni Skor: ${currentScore} Puan`
-          );
-        }
-        lastScoresMap.set(key, currentScore);
-      }
+    // 2) Gün sonu otomatik puan tablosu kontrolü (Türkiye saati 22:00)
+    const tr = getTurkeyNow();
+    if (
+      tr.hour === SUMMARY_HOUR &&
+      tr.minute === SUMMARY_MINUTE &&
+      lastSummaryDateKey !== tr.dateKey
+    ) {
+      lastSummaryDateKey = tr.dateKey;
+      const summaryText = await getLeaderboardText("GÜN SONU PUAN DURUMU");
+      await sendTelegram(summaryText);
     }
-
-    isFirstLoad = false;
   } catch (err) {
-    console.error("Veritabanı kontrol hatası:", err.message);
+    console.error("Kontrol hatası:", err.message);
   }
 }
 
-console.log("Bulut bot başlatıldı. Telegram'da @EknZbot'a 'merhaba' yaz...");
+console.log("EknZbot bulutta çalışıyor...");
 pollTelegram();
-checkDatabase();
+checkFeedbacksAndSummary();
 setInterval(pollTelegram, 2500);
-setInterval(checkDatabase, 4000);
+setInterval(checkFeedbacksAndSummary, 5000);
