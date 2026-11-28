@@ -5,12 +5,15 @@ const CHAT_ID = "8753009686";
 const DB_URL = "https://ulke-bulma-oyunu-default-rtdb.europe-west1.firebasedatabase.app";
 const PORT = process.env.PORT || 3000;
 
-// Gün sonu özet saati (Türkiye saati / sunucu saatine göre ayarlanabilir; aşağıda UTC+3 ayarlı)
 const SUMMARY_HOUR = 22;
 const SUMMARY_MINUTE = 0;
 
 let seenFeedbackIds = new Set();
 let isFirstFeedbackLoad = true;
+
+let seenPlayerKeys = new Set();
+let isFirstPlayerLoad = true;
+
 let lastUpdateId = 0;
 let lastSummaryDateKey = "";
 
@@ -23,7 +26,7 @@ http.createServer((req, res) => {
 
 async function sendTelegram(text) {
   const url = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
-  await fetch(url, {
+  const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -31,6 +34,9 @@ async function sendTelegram(text) {
       text
     })
   });
+  if (!res.ok) {
+    throw new Error(`Telegram HTTP ${res.status}`);
+  }
 }
 
 function getTurkeyNow() {
@@ -62,12 +68,7 @@ async function getLeaderboardText(title = "GÜNCEL PUAN TABLOSU") {
     return `${title}\n\nHenüz kayıtlı skor bulunmuyor.`;
   }
 
-  const medals = ["1.", "2.", "3."];
-  const lines = players.slice(0, 15).map((p, idx) => {
-    const prefix = medals[idx] || `${idx + 1}.`;
-    return `${prefix} ${p.name} — ${p.score} puan`;
-  });
-
+  const lines = players.slice(0, 15).map((p, idx) => `${idx + 1}. ${p.name} — ${p.score} puan`);
   return `${title}\n\n${lines.join("\n")}`;
 }
 
@@ -91,7 +92,7 @@ async function pollTelegram() {
         await sendTelegram(board);
       } else if (msgText === "merhaba" || msgText === "/start") {
         await sendTelegram(
-          "Selam! Hazırım.\n\n• Anlık sıralama için: puan veya puan tablosu yaz.\n• Her gün 22:00'de otomatik gün sonu puan durumu atarım.\n• Yeni geri bildirimleri anında haber veririm."
+          "Selam! Hazırım.\n\n• Yeni kullanıcı girişlerini haber veririm.\n• Yeni geri bildirimleri anında iletirim.\n• 'puan' yazarsan anlık tabloyu atarım."
         );
       }
     }
@@ -100,9 +101,26 @@ async function pollTelegram() {
   }
 }
 
-async function checkFeedbacksAndSummary() {
+async function checkEventsAndSummary() {
   try {
-    // 1) Yeni geri bildirimleri kontrol et (skor artışlarında spam yapmaz)
+    // 1) Yeni kullanıcı girişlerini kontrol et (yeni skor artışlarında mesaj atmaz)
+    const scRes = await fetch(`${DB_URL}/scores.json`);
+    const scData = await scRes.json();
+
+    if (scData && typeof scData === "object") {
+      for (const [key, item] of Object.entries(scData)) {
+        if (!seenPlayerKeys.has(key)) {
+          seenPlayerKeys.add(key);
+          if (!isFirstPlayerLoad) {
+            const playerLabel = (item && (item.name || item.player)) || decodeURIComponent(key);
+            await sendTelegram(`Yeni Kullanıcı Girişi!\nOyuncu: ${playerLabel}`);
+          }
+        }
+      }
+    }
+    isFirstPlayerLoad = false;
+
+    // 2) Yeni geri bildirimleri kontrol et
     const fbRes = await fetch(`${DB_URL}/feedbacks.json`);
     const fbData = await fbRes.json();
 
@@ -112,7 +130,7 @@ async function checkFeedbacksAndSummary() {
           seenFeedbackIds.add(id);
           if (!isFirstFeedbackLoad) {
             await sendTelegram(
-              `Yeni Geri Bildirim!\nOyuncu: ${item.player || "Anonim"}\nSkor: ${item.score ?? 0}\nMesaj: ${item.message}`
+              `Yeni Geri Bildirim!\nOyuncu: ${item.player || "Anonim"}\nMesaj: ${item.message}`
             );
           }
         }
@@ -120,7 +138,7 @@ async function checkFeedbacksAndSummary() {
     }
     isFirstFeedbackLoad = false;
 
-    // 2) Gün sonu otomatik puan tablosu kontrolü (Türkiye saati 22:00)
+    // 3) Gün sonu otomatik puan tablosu kontrolü (Türkiye saati 22:00)
     const tr = getTurkeyNow();
     if (
       tr.hour === SUMMARY_HOUR &&
@@ -138,6 +156,6 @@ async function checkFeedbacksAndSummary() {
 
 console.log("EknZbot bulutta çalışıyor...");
 pollTelegram();
-checkFeedbacksAndSummary();
-setInterval(pollTelegram, 2500);
-setInterval(checkFeedbacksAndSummary, 5000);
+checkEventsAndSummary();
+setInterval(pollTelegram, 3000);
+setInterval(checkEventsAndSummary, 5000);
