@@ -1,7 +1,7 @@
 const http = require("http");
 
 const BOT_TOKEN = "9208153652:AAFw6yyqlNIgCmobhFPgXe1zKFf00-AsW_I";
-let CHAT_ID = "";
+let CHAT_ID = "8753009686";
 const DB_URL = "https://ulke-bulma-oyunu-default-rtdb.europe-west1.firebasedatabase.app";
 const PORT = process.env.PORT || 3000;
 
