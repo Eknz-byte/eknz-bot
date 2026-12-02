@@ -6,6 +6,10 @@ const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "BURAYA_KENDI_CHAT_IDNI_YAZ";
 const FIREBASE_DB_URL = "https://ulke-bulma-oyunu-default-rtdb.europe-west1.firebasedatabase.app";
 // ===========================================
 
+if (!TELEGRAM_BOT_TOKEN || TELEGRAM_BOT_TOKEN.includes("BURAYA_")) {
+  console.error("UYARI: TELEGRAM_BOT_TOKEN ayarlanmamış!");
+}
+
 const TG_API = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`;
 
 let knownPlayers = new Set();
@@ -16,15 +20,23 @@ let lastScheduledKey = "";
 
 async function sendTelegram(chatId, text) {
   try {
-    await fetch(`${TG_API}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: text,
-        parse_mode: "HTML"
-      })
-    });
+    const maxLen = 4000;
+    for (let i = 0; i < text.length; i += maxLen) {
+      const part = text.slice(i, i + maxLen);
+      const res = await fetch(`${TG_API}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: part,
+          parse_mode: "HTML"
+        })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        console.error("Telegram API reddetti:", data.description);
+      }
+    }
   } catch (err) {
     console.error("Telegram mesaj hatası:", err.message);
   }
@@ -60,7 +72,6 @@ async function getActivePlayersInfo() {
   };
 }
 
-// Tüm oyuncuları veya istenen limitte listeyi oluştur
 async function buildLeaderboardReport(limit = null) {
   const scoresData = await fetchFirebase("scores");
   const activeInfo = await getActivePlayersInfo();
@@ -149,7 +160,9 @@ async function pollTelegramCommands() {
     const res = await fetch(`${TG_API}/getUpdates?offset=${lastUpdateId + 1}&timeout=20`);
     const data = await res.json();
 
-    if (data.ok && Array.isArray(data.result)) {
+    if (!data.ok) {
+      console.error("getUpdates hatası:", data.description);
+    } else if (Array.isArray(data.result)) {
       for (const update of data.result) {
         lastUpdateId = update.update_id;
         const message = update.message;
@@ -157,6 +170,7 @@ async function pollTelegramCommands() {
 
         const chatId = message.chat.id;
         const text = message.text.toLowerCase().trim();
+        console.log(`Gelen mesaj [${chatId}]: ${message.text}`);
 
         if (
           text.includes("kaç kişi") ||
