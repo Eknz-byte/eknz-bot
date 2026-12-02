@@ -9,6 +9,9 @@ const FIREBASE_DB_URL = "https://ulke-bulma-oyunu-default-rtdb.europe-west1.fire
 if (!TELEGRAM_BOT_TOKEN || TELEGRAM_BOT_TOKEN.includes("BURAYA_")) {
   console.error("UYARI: TELEGRAM_BOT_TOKEN ayarlanmamış!");
 }
+if (!ADMIN_CHAT_ID || ADMIN_CHAT_ID.includes("BURAYA_")) {
+  console.warn("UYARI: ADMIN_CHAT_ID ayarlanmamış! Yeni oyuncu/geri bildirim mesajları gitmez.");
+}
 
 const TG_API = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`;
 
@@ -19,6 +22,11 @@ let lastUpdateId = 0;
 let lastScheduledKey = "";
 
 async function sendTelegram(chatId, text) {
+  if (!chatId || String(chatId).includes("BURAYA_")) {
+    console.warn("Mesaj gönderilemedi: geçerli bir chatId yok.");
+    return;
+  }
+
   try {
     const maxLen = 4000;
     for (let i = 0; i < text.length; i += maxLen) {
@@ -55,14 +63,20 @@ async function fetchFirebase(path) {
 
 async function getActivePlayersInfo() {
   const data = await fetchFirebase("activePlayers");
-  if (!data) return { count: 0, names: [] };
-
   const now = Date.now();
   const activeNames = [];
 
-  for (const [, info] of Object.entries(data)) {
-    if (info && info.lastActive && (now - Number(info.lastActive) <= 120000)) {
-      activeNames.push(info.playerName || "Misafir");
+  if (data && typeof data === "object") {
+    for (const [key, info] of Object.entries(data)) {
+      if (!info || typeof info !== "object") continue;
+
+      const lastTs = Number(info.lastActive || info.timestamp || info.updatedAt || 0);
+      const isRecent = lastTs > 0 && (now - lastTs <= 180000);
+      const isExplicitOnline = info.online === true || info.active === true;
+
+      if (isRecent || (isExplicitOnline && (!lastTs || now - lastTs <= 600000))) {
+        activeNames.push(info.playerName || info.name || key || "Misafir");
+      }
     }
   }
 
@@ -104,11 +118,30 @@ async function buildLeaderboardReport(limit = null) {
   return msg;
 }
 
+async function buildFeedbacksReport() {
+  const feedbackData = await fetchFirebase("feedbacks");
+  if (!feedbackData || typeof feedbackData !== "object") {
+    return "💬 Henüz kayıtlı geri bildirim bulunmuyor.";
+  }
+
+  const items = Object.values(feedbackData).filter(fb => fb && fb.message);
+  if (items.length === 0) {
+    return "💬 Henüz kayıtlı geri bildirim bulunmuyor.";
+  }
+
+  let msg = `💬 <b>TÜM GERİ BİLDİRİMLER (${items.length})</b>\n\n`;
+  items.forEach((fb, idx) => {
+    msg += `${idx + 1}. <b>${fb.player || "Anonim"}</b> (⭐ ${Number(fb.score || 0)}): <i>${fb.message}</i>\n\n`;
+  });
+
+  return msg.trim();
+}
+
 async function checkDatabaseUpdates() {
   const scoresData = await fetchFirebase("scores");
   const feedbackData = await fetchFirebase("feedbacks");
 
-  if (scoresData) {
+  if (scoresData && typeof scoresData === "object") {
     for (const [key, player] of Object.entries(scoresData)) {
       if (!knownPlayers.has(key)) {
         knownPlayers.add(key);
@@ -122,7 +155,7 @@ async function checkDatabaseUpdates() {
     }
   }
 
-  if (feedbackData) {
+  if (feedbackData && typeof feedbackData === "object") {
     for (const [key, fb] of Object.entries(feedbackData)) {
       if (!knownFeedbacks.has(key)) {
         knownFeedbacks.add(key);
@@ -186,6 +219,14 @@ async function pollTelegramCommands() {
           }
           await sendTelegram(chatId, reply);
         } else if (
+          text.includes("feedback") ||
+          text.includes("geri bildirim") ||
+          text.includes("yorum") ||
+          text === "/feedback"
+        ) {
+          const fbReport = await buildFeedbacksReport();
+          await sendTelegram(chatId, fbReport);
+        } else if (
           text.includes("sıralama") ||
           text.includes("puan") ||
           text.includes("skor") ||
@@ -196,7 +237,7 @@ async function pollTelegramCommands() {
         } else if (text === "/start") {
           await sendTelegram(
             chatId,
-            "🤖 Bot aktif!\n• 'Şu an kaç kişi oynuyor' yazarak canlı oyuncuları görebilirsin.\n• 'Puan' yazarak tüm puan listesini çekebilirsin."
+            "🤖 Bot aktif!\n• 'Şu an kaç kişi oynuyor' yazarak canlı oyuncuları görebilirsin.\n• 'Puan' yazarak tüm puan listesini çekebilirsin.\n• 'Feedback' yazarak geçmiş geri bildirimleri görebilirsin."
           );
         }
       }
